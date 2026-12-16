@@ -1,158 +1,241 @@
 
 import os
 import time
-import requests
-import yfinance as yf
-import pandas as pd
-from flask import Flask
 import threading
+import requests
+import pandas as pd
+import yfinance as yf
+from flask import Flask
 
+app = Flask(__name__)
+
+# SOZLAMALAR
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 
 SYMBOL = "GC=F"
+TIMEFRAME = "1h"
 CHECK_INTERVAL = 60
+HISTORY_PERIOD = "30d"
 
-last_signal = None
+last_processed = None
+monitor_thread = None
+thread_lock = threading.Lock()
 
-def send_message(message):
+
+# TELEGRAM XABAR YUBORISH
+def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        print("BOT_TOKEN yoki CHAT_ID sozlanmagan")
-        return
+        raise RuntimeError("BOT_TOKEN yoki CHAT_ID mavjud emas")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    try:
-        response = requests.post(
-            url,
-            data={"chat_id": CHAT_ID, "text": message},
-            timeout=15
-        )
-        response.raise_for_status()
-    except Exception as e:
-        print("Telegram xatosi:", e)
+    response = requests.post(
+        url,
+        json={
+            "chat_id": CHAT_ID,
+            "text": message
+        },
+        timeout=20
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram xatosi: {result}")
 
 
+# OLTIN SHAMLARINI OLISH
 def get_candles():
     df = yf.download(
         SYMBOL,
-        period="30d",
-        interval="1h",
+        period=HISTORY_PERIOD,
+        interval=TIMEFRAME,
         progress=False,
-        auto_adjust=False
+        auto_adjust=False,
+        threads=False
     )
 
     if df.empty:
-        raise ValueError("Narx ma'lumoti yo'q")
+        raise RuntimeError("Oltin ma'lumotlari kelmadi")
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    df = df[["Open", "High", "Low", "Close"]].dropna()
+    df.index = pd.to_datetime(df.index, utc=True)
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
 
-    # Faqat yopilgan shamlarni olish
+    # Faqat to'liq yopilgan shamlarni olish
     now = pd.Timestamp.now(tz="UTC")
+    df = df[
+        df.index + pd.Timedelta(hours=1) <= now
+    ]
 
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC")
-    else:
-        df.index = df.index.tz_convert("UTC")
+    df = df.dropna(subset=["High", "Low"])
 
-    df = df[df.index + pd.Timedelta(hours=1) <= now]
+    if len(df) < 3:
+        raise RuntimeError("Shamlar yetarli emas")
 
     return df
 
 
-def detect_engulfing(df):
-    if len(df) < 2:
-        return None
+# OUTSIDE BAR SHARTI
+def is_outside_bar(old_candle, new_candle):
 
-    old = df.iloc[-2]
-    new = df.iloc[-1]
+    old_high = float(old_candle["High"])
+    old_low = float(old_candle["Low"])
 
-    # BUY: yangi yashil sham eski qizil
-    # sham tanasini to'liq qoplaydi
-    bullish = (
-        old["Close"] < old["Open"]
-        and new["Close"] > new["Open"]
-        and new["Open"] <= old["Close"]
-        and new["Close"] >= old["Open"]
+    new_high = float(new_candle["High"])
+    new_low = float(new_candle["Low"])
+
+    return (
+        new_high > old_high
+        and new_low < old_low
     )
 
-    # SELL: yangi qizil sham eski yashil
-    # sham tanasini to'liq qoplaydi
-    bearish = (
-        old["Close"] > old["Open"]
-        and new["Close"] < new["Open"]
-        and new["Open"] >= old["Close"]
-        and new["Close"] <= old["Open"]
-    )
 
-    if bullish:
-        return "BUY"
+# OXIRGI SIGNALNI TOPISH
+def find_last_signal(df):
 
-    if bearish:
-        return "SELL"
+    last_signal_index = None
 
-    return None
+    for i in range(1, len(df)):
+        old_candle = df.iloc[i - 1]
+        new_candle = df.iloc[i]
+
+        if is_outside_bar(old_candle, new_candle):
+            last_signal_index = i
+
+    return last_signal_index
 
 
-def analyze():
-    global last_signal
+# BOT ISHGA TUSHGANDA HISOBOT
+def send_startup_report(df):
 
-    df = get_candles()
-    signal = detect_engulfing(df)
+    signal_index = find_last_signal(df)
 
-    if signal is None:
-        return
+    if signal_index is None:
 
-    candle_time = str(df.index[-1])
+        message = (
+            "OLTIN - 1 SOATLIK HISOBOT\n\n"
+            "TradeMind Gold ishga tushdi.\n\n"
+            "Oxirgi 30 kunlik tarixda "
+            "Outside Bar topilmadi.\n\n"
+            "Kuzatuv boshlandi."
+        )
 
-    if last_signal == candle_time:
-        return
+    else:
 
-    last_signal = candle_time
+        candles_ago = len(df) - 1 - signal_index
 
-    price = float(df.iloc[-1]["Close"])
+        message = (
+            "OLTIN - 1 SOATLIK HISOBOT\n\n"
+            "TradeMind Gold ishga tushdi.\n\n"
+            f"Oxirgi Outside Bar: {candles_ago} ta sham oldin.\n\n"
+            "Kuzatuv boshlandi."
+        )
 
-    message = (
-        "🤖 TRADEMIND AI\n\n"
-        "🟡 GOLD FUTURES (GC=F)\n"
-        "⏰ Timeframe: H1\n"
-        f"📊 Signal: {signal}\n"
-        f"💰 Price: {price:.2f}\n"
-        f"🕯 Pattern: {'Bullish' if signal == 'BUY' else 'Bearish'} Engulfing\n"
-        f"🕒 Candle: {candle_time}\n\n"
-        "⚠️ Signal tasdiqlashni talab qiladi."
-    )
-
-    send_message(message)
-    print(message)
+    send_telegram(message)
 
 
-def main():
-    print("TradeMind AI started")
+# YANGI SHAMLARNI TEKSHIRISH
+def monitor():
 
+    global last_processed
+
+    # Birinchi ma'lumot va Telegram hisobotini kutish
     while True:
         try:
-            analyze()
-        except Exception as e:
-            print("Error:", e)
+            df = get_candles()
 
-        time.sleep(CHECK_INTERVAL)
+            send_startup_report(df)
+
+            last_processed = df.index[-1]
+
+            print("Boshlang'ich hisobot yuborildi")
+            break
+
+        except Exception as error:
+            print("Boshlang'ich xato:", error)
+            time.sleep(60)
+
+    # Doimiy kuzatuv
+    while True:
+
+        try:
+            time.sleep(CHECK_INTERVAL)
+
+            df = get_candles()
+
+            new_rows = df[df.index > last_processed]
+
+            for candle_time, new_candle in new_rows.iterrows():
+
+                previous_rows = df[df.index < candle_time]
+
+                if previous_rows.empty:
+                    continue
+
+                old_candle = previous_rows.iloc[-1]
+
+                if is_outside_bar(old_candle, new_candle):
+
+                    message = (
+                        "OLTIN - YANGI SIGNAL!\n\n"
+                        "Vaqt oralig'i: 1 SOAT\n"
+                        "Bozor: GC=F\n\n"
+                        "Yangi sham yopildi.\n"
+                        "Eski shamning tepa chegarasi "
+                        "ham, pastki chegarasi ham olindi.\n\n"
+                        "OUTSIDE BAR HOSIL BO'LDI!"
+                    )
+
+                    send_telegram(message)
+
+                    print("Yangi signal yuborildi")
+
+                last_processed = candle_time
+
+        except Exception as error:
+
+            print("Kuzatuv xatosi:", error)
+            time.sleep(30)
 
 
-app = Flask(__name__)
-
+# SERVER
 @app.route("/")
 def home():
-    return "TradeMind AI is running!"
+    return "TradeMind Gold is running!"
 
 
-if __name__ == "__main__":
-    threading.Thread(target=main, daemon=True).start()
+@app.route("/health")
+def health():
+    return {
+        "status": "running",
+        "symbol": SYMBOL,
+        "timeframe": TIMEFRAME
+    }
 
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 10000))
-    )
+
+# MONITORING THREAD
+def start_monitor():
+
+    global monitor_thread
+
+    with thread_lock:
+
+        if monitor_thread is None or not monitor_thread.is_alive():
+
+            monitor_thread = threading.Thread(
+                target=monitor,
+                daemon=True
+            )
+
+            monitor_thread.start()
+
+
+start_monitor()
+                
